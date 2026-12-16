@@ -18,18 +18,22 @@
 # ==========================================
 # CONFIGURATION
 # ==========================================
-DRY_RUN="${DRY_RUN:-true}"                                 # Set to 'false' to actively delete files from your disk
-INTERACTIVE="${INTERACTIVE:-true}"                         # If true and running in a terminal, prompts for confirmation before deleting each item
-MAX_DELETE="${MAX_DELETE:-30}"                             # Safety circuit breaker: abort with 0 deletions if candidates exceed this count (0 = unlimited)
-CONTAINER_NAME="${CONTAINER_NAME:-transmission}"           # Name of the Transmission Docker container
-DOWNLOADS_DIR="${DOWNLOADS_DIR:-/mnt/user/data/downloads}" # Parent path where your source folders live
+DRY_RUN="${DRY_RUN:-true}"                                            # Set to 'false' to actively delete files from your disk
+INTERACTIVE="${INTERACTIVE:-true}"                                    # If true and running in a terminal, prompts for confirmation before deleting each item
+MAX_DELETE="${MAX_DELETE:-30}"                                        # Safety circuit breaker: abort with 0 deletions if candidates exceed this count (0 = unlimited)
+CONTAINER_NAME="${CONTAINER_NAME:-transmission}"                      # Name of the Transmission Docker container
+DOWNLOADS_DIR="${DOWNLOADS_DIR:-/mnt/user/data/downloads}"            # Host path where your download folders live
+CONTAINER_DOWNLOADS_DIR="${CONTAINER_DOWNLOADS_DIR:-/data/downloads}" # Matching downloads path inside the Transmission container
 
 # Transmission Credentials
 TR_USER="${TR_USER:-YOUR_USERNAME_HERE}"
 TR_PASS="${TR_PASS:-YOUR_PASSWORD_HERE}"
 
-# Target subdirectories to audit
+# Target subdirectories to audit (1 level under DOWNLOADS_DIR)
 TARGET_FOLDERS=("tv" "tv-fourk" "movies" "movies-fourk")
+
+# Cross-seed directory (2 levels deep: <CROSS_SEED_FOLDER>/<Tracker>/<item>; set empty to disable)
+CROSS_SEED_FOLDER="${CROSS_SEED_FOLDER:-cross-seeds}"
 
 # Table Formatting
 COL_NAME=105
@@ -101,42 +105,76 @@ if ! ALL_TORRENT_DETAILS=$(docker exec "$CONTAINER_NAME" transmission-remote "${
 fi
 
 # -----------------------------------------------------------------
-# POPULATE HASHMAP WITH LITERAL DISK PAYLOAD PATH NAMES
+# POPULATE HASHMAP WITH LITERAL DISK PAYLOAD PATHS (LOCATION + NAME)
 # -----------------------------------------------------------------
+# Strip trailing slashes so prefix-stripping (${tloc#prefix/}) behaves consistently
+CONTAINER_DOWNLOADS_DIR="${CONTAINER_DOWNLOADS_DIR%/}"
+DOWNLOADS_DIR="${DOWNLOADS_DIR%/}"
+
+# Keyed by "<relative_dir>/<sanitized_disk_name>" so a cross-seed in another folder
+# cannot mask a ghost file with the same name in a standard download folder.
 declare -A LIVE_FILENAME_MAP
 
-while IFS= read -r info_line; do
-    # Extract the "  Name: <value>" field from each torrent block.
-    if [[ "$info_line" =~ ^[[:space:]]+Name:[[:space:]]+(.+)$ ]]; then
-        disk_name="${BASH_REMATCH[1]}"
-        if [ -n "$disk_name" ]; then
-            # Apply Transmission's sanitize_subpath rules (libtransmission/torrent-files.cc).
-            # On Linux, os_specific=false so it replaces Win32 reserved chars AND control chars:
-            #   " * : < > ? \ |  ->  _
-            # (Forward slash is handled as a path separator, not present in the root name.)
-            disk_name=$(printf '%s' "$disk_name" | tr '"*:<>?\\|' '_________')
-            LIVE_FILENAME_MAP["$disk_name"]=1
-        fi
+# Parse `transmission-remote -t all --info` in a single awk pass.
+# Fields are separated by ASCII Unit Separator (\037 / \x1f), which never appears in filenames.
+while IFS=$'\x1f' read -r tloc disk_name; do
+    if [[ "$tloc" == "${CONTAINER_DOWNLOADS_DIR}/"* ]]; then
+        rel_loc="${tloc#"${CONTAINER_DOWNLOADS_DIR}/"}"
+        LIVE_FILENAME_MAP["${rel_loc}/${disk_name}"]=1
     fi
-done <<< "$ALL_TORRENT_DETAILS"
+done < <(awk '
+    # Emit the buffered (Location, Name) pair, then reset for the next torrent block
+    function flush() {
+        if (name != "" && loc != "") {
+            # Match Transmission on-disk filename sanitization (libtransmission/torrent-files.cc):
+            # Win32 reserved chars (" * : < > ? \ |) are replaced with "_" in-place to avoid forking tr.
+            gsub(/["*:<>?\\|]/, "_", name)
+            printf "%s\037%s\n", loc, name
+        }
+        name = ""; loc = ""
+    }
+    # Each torrent block in --info begins with a standalone "NAME" section header
+    /^NAME$/ { flush(); next }
+    /^[[:space:]]+Name:[[:space:]]+/ {
+        v = $0; sub(/^[[:space:]]+Name:[[:space:]]+/, "", v); name = v; next
+    }
+    /^[[:space:]]+Location:[[:space:]]+/ {
+        v = $0; sub(/^[[:space:]]+Location:[[:space:]]+/, "", v); sub(/\/+$/, "", v); loc = v; next
+    }
+    END { flush() }
+' <<< "$ALL_TORRENT_DETAILS")
 
 if [ "${#LIVE_FILENAME_MAP[@]}" -eq 0 ]; then
-    echo "ERROR: Transmission returned 0 active torrents. Safety abort to prevent mass deletion."
+    echo "ERROR: Transmission returned 0 active torrents under ${CONTAINER_DOWNLOADS_DIR}. Safety abort to prevent mass deletion."
     if [ -f "/usr/local/emhttp/webGui/scripts/notify" ] && [ ! -t 1 ] && ! grep -q "startScript.sh" "/proc/${PPID}/cmdline" 2> /dev/null; then
         /usr/local/emhttp/webGui/scripts/notify -i alert -s "Transmission Ghosts Aborted" -d "Transmission returned 0 active torrents; aborted to prevent mass deletion."
     fi
     exit 1
 fi
 
+# Build list of relative directories to scan (standard folders + per-tracker cross-seed subdirs).
+# -print0 / sort -z handles tracker folder names containing spaces or special characters safely.
+SCAN_DIRS=()
+for folder in "${TARGET_FOLDERS[@]}"; do
+    if [ -d "${DOWNLOADS_DIR}/${folder}" ]; then
+        SCAN_DIRS+=("$folder")
+    fi
+done
+if [ -n "$CROSS_SEED_FOLDER" ] && [ -d "${DOWNLOADS_DIR}/${CROSS_SEED_FOLDER}" ]; then
+    while read -r -d $'\0' tracker_dir; do
+        SCAN_DIRS+=("${CROSS_SEED_FOLDER}/$(basename "$tracker_dir")")
+    done < <(find "${DOWNLOADS_DIR}/${CROSS_SEED_FOLDER}" -maxdepth 1 -mindepth 1 -type d -print0 | sort -z)
+fi
+
 echo "Database mapping complete (${#LIVE_FILENAME_MAP[@]} physical root assets cached)."
-echo "Scanning disk shares: ${TARGET_FOLDERS[*]}..."
+echo "Scanning disk shares: ${SCAN_DIRS[*]}..."
 echo "----------------------------------------"
 
 TOTAL_UNREFERENCED_KBYTES=0
 UNREF_COUNT=0
 
-for folder in "${TARGET_FOLDERS[@]}"; do
-    CURRENT_DIR="${DOWNLOADS_DIR}/${folder}"
+for rel_dir in "${SCAN_DIRS[@]}"; do
+    CURRENT_DIR="${DOWNLOADS_DIR}/${rel_dir}"
     if [ ! -d "$CURRENT_DIR" ]; then continue; fi
 
     echo "Scanning disk share: $CURRENT_DIR"
@@ -153,7 +191,7 @@ for folder in "${TARGET_FOLDERS[@]}"; do
         TORRENT_MATCH=false
 
         # Matches your actual folder string on disk directly to what Transmission wrote on disk
-        if [ "${LIVE_FILENAME_MAP["$ITEM_NAME"]}" ]; then
+        if [ "${LIVE_FILENAME_MAP["${rel_dir}/${ITEM_NAME}"]}" ]; then
             TORRENT_MATCH=true
         fi
 

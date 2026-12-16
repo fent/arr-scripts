@@ -8,14 +8,14 @@
 #   and removes the torrent from Transmission and its data.
 #
 # HOW IT WORKS:
-#   1. Extracts a list of all active numeric Torrent IDs from Transmission.
-#   2. Loops through every single ID and calls 'transmission-remote -t ID --info'.
-#   3. Scans tracker error output strictly for terms like "unregistered", "not found", or "deleted".
-#   4. If an error is found, it calculates its path on your drive.
-#   5. If the path exists inside your target shares (tv, movies, etc.), it's
-#      flagged as an errored torrent.
-#   6. If DRY_RUN is false, it commands Transmission to drop the torrent and
-#      delete its data.
+#   1. Pulls full metadata for all active torrents in a single RPC call
+#      ('transmission-remote -t all --info').
+#   2. Parses all torrent blocks in one awk pass, matching tracker errors
+#      strictly for terms like "unregistered", "not found", or "deleted".
+#   3. Resolves each errored torrent's host path under target shares (tv,
+#      movies, etc.) or cross-seeds/.
+#   4. If DRY_RUN is false, removes the torrent from Transmission and unlinks
+#      its download path.
 #
 # SAFETY GATES:
 # - Generic "error:" messages (like a slow disk spinning up or a temporary
@@ -26,18 +26,22 @@
 # ==========================================
 # CONFIGURATION
 # ==========================================
-DRY_RUN="${DRY_RUN:-true}"                                 # Set to 'false' to actively delete from Transmission
-INTERACTIVE="${INTERACTIVE:-true}"                         # If true and running in a terminal, prompts for confirmation before deleting each item
-MAX_DELETE="${MAX_DELETE:-50}"                             # Safety circuit breaker: abort with 0 deletions if candidates exceed this count (0 = unlimited)
-CONTAINER_NAME="${CONTAINER_NAME:-transmission}"           # Name of the Transmission Docker container
-DOWNLOADS_DIR="${DOWNLOADS_DIR:-/mnt/user/data/downloads}" # Parent path where your source folders live
+DRY_RUN="${DRY_RUN:-true}"                                            # Set to 'false' to actively delete from Transmission
+INTERACTIVE="${INTERACTIVE:-true}"                                    # If true and running in a terminal, prompts for confirmation before deleting each item
+MAX_DELETE="${MAX_DELETE:-50}"                                        # Safety circuit breaker: abort with 0 deletions if candidates exceed this count (0 = unlimited)
+CONTAINER_NAME="${CONTAINER_NAME:-transmission}"                      # Name of the Transmission Docker container
+DOWNLOADS_DIR="${DOWNLOADS_DIR:-/mnt/user/data/downloads}"            # Host path where your download folders live
+CONTAINER_DOWNLOADS_DIR="${CONTAINER_DOWNLOADS_DIR:-/data/downloads}" # Matching downloads path inside the Transmission container
 
 # Transmission Credentials
 TR_USER="${TR_USER:-YOUR_USERNAME_HERE}"
 TR_PASS="${TR_PASS:-YOUR_PASSWORD_HERE}"
 
-# Target subdirectories to audit
+# Target subdirectories to audit (1 level under DOWNLOADS_DIR)
 TARGET_FOLDERS=("tv" "tv-fourk" "movies" "movies-fourk")
+
+# Cross-seed directory (matches <CROSS_SEED_FOLDER> and <CROSS_SEED_FOLDER>/<Tracker>; set empty to disable)
+CROSS_SEED_FOLDER="${CROSS_SEED_FOLDER:-cross-seeds}"
 
 # Table Formatting
 COL_NAME=80
@@ -103,8 +107,16 @@ if ! echo "$RAW_MANIFEST" | grep -q "Sum:"; then
     exit 1
 fi
 
-# Extract every active numerical ID row cleanly out of Transmission's list table
-ALL_IDS=$(echo "$RAW_MANIFEST" | tail -n +2 | head -n -1 | awk '{print $1}' | tr -d '*')
+echo "Pulling full metadata for all active torrents..."
+if ! ALL_TORRENT_DETAILS=$(docker exec "$CONTAINER_NAME" transmission-remote "${AUTH_ARGS[@]}" -t all --info 2>&1); then
+    echo "ERROR: Failed to fetch full torrent metadata from Transmission RPC. Safety abort."
+    echo "Output: $ALL_TORRENT_DETAILS"
+    exit 1
+fi
+
+# Strip trailing slashes so prefix-stripping (${LOCATION_DIR#prefix/}) behaves consistently
+CONTAINER_DOWNLOADS_DIR="${CONTAINER_DOWNLOADS_DIR%/}"
+DOWNLOADS_DIR="${DOWNLOADS_DIR%/}"
 
 # Clean, in-memory trackers
 TOTAL_TRACKER_ERR_KBYTES=0
@@ -112,84 +124,109 @@ TRACKER_ERR_COUNT=0
 HEADER_PRINTED=false
 
 # -----------------------------------------------------------------
-# CORE ENGINE: STEP DEEP SEQUENTIALLY THROUGH EVERY TORRENT ID
+# CORE ENGINE: SINGLE-PASS AWK SCAN OVER ALL TORRENT METADATA
 # -----------------------------------------------------------------
-for tid in $ALL_IDS; do
-    if [[ "$tid" =~ ^[0-9]+$ ]]; then
+# Fields are separated by ASCII Unit Separator (\037 / \x1f), which never appears in filenames.
+while IFS=$'\x1f' read -r tid LOCATION_DIR TORRENT_NAME DISK_NAME TRACKER_ERROR_MSG; do
+    # Require Location to live under CONTAINER_DOWNLOADS_DIR, then strip that prefix
+    # to get REL_DIR (e.g. "movies" or "cross-seeds/cross-seed-Blutopia")
+    if [[ "$LOCATION_DIR" != "${CONTAINER_DOWNLOADS_DIR}/"* ]]; then continue; fi
+    REL_DIR="${LOCATION_DIR#"${CONTAINER_DOWNLOADS_DIR}/"}"
 
-        # Query the explicit, untruncated internal metadata block for this database index
-        TORRENT_DETAILS=$(docker exec "$CONTAINER_NAME" transmission-remote "${AUTH_ARGS[@]}" -t "$tid" --info 2> /dev/null < /dev/null)
-
-        # Check strictly for explicit tracking registration and status connectivity failures
-        TRACKER_ERROR_MSG=$(echo "$TORRENT_DETAILS" | grep -E -i "tracker gave an error:.*(unregistered|not registered|not found|deleted|not exist|pruned)" | head -n 1 | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
-
-        # Strip the useless hardcoded CLI prefix to save table space
-        TRACKER_ERROR_MSG=$(echo "$TRACKER_ERROR_MSG" | sed -E 's/^(Tracker gave an error: |Error: |Tracker: )//i')
-
-        if [ -n "$TRACKER_ERROR_MSG" ]; then
-            # Extract internal container tracking paths
-            TORRENT_NAME=$(echo "$TORRENT_DETAILS" | grep "Name:" | cut -d':' -f2- | sed 's/^ //')
-            LOCATION_DIR=$(echo "$TORRENT_DETAILS" | grep "Location:" | cut -d':' -f2- | sed 's/^ //')
-
-            SUB_FOLDER=$(basename "$LOCATION_DIR")
-
-            # Check if this torrent belongs to one of your targeted share directories
-            MATCH_FOLDER=false
-            for f in "${TARGET_FOLDERS[@]}"; do
-                if [ "$f" = "$SUB_FOLDER" ]; then
-                    MATCH_FOLDER=true
-                    break
-                fi
-            done
-
-            if [ "$MATCH_FOLDER" = false ]; then continue; fi
-
-            ITEM_PATH="${DOWNLOADS_DIR}/${SUB_FOLDER}/${TORRENT_NAME}"
-
-            if [ -e "$ITEM_PATH" ]; then
-                ITEM_KBYTES=$(du -s "$ITEM_PATH" | awk '{print $1}')
-                HUMAN_SIZE=$(awk -v kb="$ITEM_KBYTES" 'BEGIN {printf (kb>=1048576)?"%.2f GB":((kb>=1024)?"%.2f MB":"%d KB"), (kb>=1048576)?kb/1048576:((kb>=1024)?kb/1024:kb)}')
-                TOTAL_TRACKER_ERR_KBYTES=$((TOTAL_TRACKER_ERR_KBYTES + ITEM_KBYTES))
-                TRACKER_ERR_COUNT=$((TRACKER_ERR_COUNT + 1))
-
-                if [ "$HEADER_PRINTED" = false ]; then
-                    printf "%-*s | %-*s | %-*s\n" "$COL_NAME" "Name" "$COL_SIZE" "Size" "$COL_ERROR" "Tracker Error" | sed "s/  /${NBSP}${NBSP}/g"
-                    printf '%*s\n' "$COL_TOTAL" "" | tr ' ' '-'
-                    HEADER_PRINTED=true
-                fi
-
-                disp_name="$TORRENT_NAME"
-                if [ ${#disp_name} -gt $COL_NAME ]; then
-                    trunc_len=$((COL_NAME - 3))
-                    disp_name="${disp_name:0:$trunc_len}..."
-                fi
-
-                disp_err="$TRACKER_ERROR_MSG"
-                if [ ${#disp_err} -gt $COL_ERROR ]; then
-                    trunc_err=$((COL_ERROR - 3))
-                    disp_err="${disp_err:0:$trunc_err}..."
-                fi
-
-                # Compensate for Bash printf multibyte padding bug on Name
-                len_char_name=${#disp_name}
-                len_byte_name=$(printf "%s" "$disp_name" | wc -c)
-                name_width=$((COL_NAME + len_byte_name - len_char_name))
-
-                # Compensate for Bash printf multibyte padding bug on Error
-                len_char_err=${#disp_err}
-                len_byte_err=$(printf "%s" "$disp_err" | wc -c)
-                err_width=$((COL_ERROR + len_byte_err - len_char_err))
-
-                printf "%-*s | %-*s | %-*s\n" "$name_width" "$disp_name" "$COL_SIZE" "$HUMAN_SIZE" "$err_width" "$disp_err" | sed "s/  /${NBSP}${NBSP}/g"
-
-                CANDIDATE_IDS+=("$tid")
-                CANDIDATE_PATHS+=("$ITEM_PATH")
-                CANDIDATE_NAMES+=("$TORRENT_NAME")
-                CANDIDATE_KBYTES+=("$ITEM_KBYTES")
-            fi
+    # Check if this torrent belongs to one of your targeted share directories or cross-seeds
+    MATCH_FOLDER=false
+    for f in "${TARGET_FOLDERS[@]}"; do
+        if [ "$f" = "$REL_DIR" ]; then
+            MATCH_FOLDER=true
+            break
+        fi
+    done
+    if [ "$MATCH_FOLDER" = false ] && [ -n "$CROSS_SEED_FOLDER" ]; then
+        if [ "$REL_DIR" = "$CROSS_SEED_FOLDER" ] || [[ "$REL_DIR" == "${CROSS_SEED_FOLDER}/"* ]]; then
+            MATCH_FOLDER=true
         fi
     fi
-done
+
+    if [ "$MATCH_FOLDER" = false ]; then continue; fi
+
+    ITEM_PATH="${DOWNLOADS_DIR}/${REL_DIR}/${DISK_NAME}"
+
+    if [ -e "$ITEM_PATH" ]; then
+        ITEM_KBYTES=$(du -s "$ITEM_PATH" | awk '{print $1}')
+        HUMAN_SIZE=$(awk -v kb="$ITEM_KBYTES" 'BEGIN {printf (kb>=1048576)?"%.2f GB":((kb>=1024)?"%.2f MB":"%d KB"), (kb>=1048576)?kb/1048576:((kb>=1024)?kb/1024:kb)}')
+        TOTAL_TRACKER_ERR_KBYTES=$((TOTAL_TRACKER_ERR_KBYTES + ITEM_KBYTES))
+        TRACKER_ERR_COUNT=$((TRACKER_ERR_COUNT + 1))
+
+        if [ "$HEADER_PRINTED" = false ]; then
+            printf "%-*s | %-*s | %-*s\n" "$COL_NAME" "Name" "$COL_SIZE" "Size" "$COL_ERROR" "Tracker Error" | sed "s/  /${NBSP}${NBSP}/g"
+            printf '%*s\n' "$COL_TOTAL" "" | tr ' ' '-'
+            HEADER_PRINTED=true
+        fi
+
+        disp_name="$TORRENT_NAME"
+        if [ ${#disp_name} -gt $COL_NAME ]; then
+            trunc_len=$((COL_NAME - 3))
+            disp_name="${disp_name:0:$trunc_len}..."
+        fi
+
+        disp_err="$TRACKER_ERROR_MSG"
+        if [ ${#disp_err} -gt $COL_ERROR ]; then
+            trunc_err=$((COL_ERROR - 3))
+            disp_err="${disp_err:0:$trunc_err}..."
+        fi
+
+        # Compensate for Bash printf multibyte padding bug on Name
+        len_char_name=${#disp_name}
+        len_byte_name=$(printf "%s" "$disp_name" | wc -c)
+        name_width=$((COL_NAME + len_byte_name - len_char_name))
+
+        # Compensate for Bash printf multibyte padding bug on Error
+        len_char_err=${#disp_err}
+        len_byte_err=$(printf "%s" "$disp_err" | wc -c)
+        err_width=$((COL_ERROR + len_byte_err - len_char_err))
+
+        printf "%-*s | %-*s | %-*s\n" "$name_width" "$disp_name" "$COL_SIZE" "$HUMAN_SIZE" "$err_width" "$disp_err" | sed "s/  /${NBSP}${NBSP}/g"
+
+        CANDIDATE_IDS+=("$tid")
+        CANDIDATE_PATHS+=("$ITEM_PATH")
+        CANDIDATE_NAMES+=("$TORRENT_NAME")
+        CANDIDATE_KBYTES+=("$ITEM_KBYTES")
+    fi
+done < <(awk '
+    # Emit errored torrent records at each block boundary, then reset for the next block
+    function flush() {
+        if (id != "" && name != "" && loc != "" && err != "") {
+            # Match Transmission on-disk filename sanitization (" * : < > ? \ | -> _)
+            disk = name
+            gsub(/["*:<>?\\|]/, "_", disk)
+            printf "%s\037%s\037%s\037%s\037%s\n", id, loc, name, disk, err
+        }
+        id = ""; name = ""; loc = ""; err = ""
+    }
+    /^NAME$/ { flush(); next }
+    /^[[:space:]]+Id:[[:space:]]+/ {
+        v = $0; sub(/^[[:space:]]+Id:[[:space:]]+/, "", v); sub(/[[:space:]]+$/, "", v); id = v; next
+    }
+    /^[[:space:]]+Name:[[:space:]]+/ {
+        v = $0; sub(/^[[:space:]]+Name:[[:space:]]+/, "", v); name = v; next
+    }
+    /^[[:space:]]+Location:[[:space:]]+/ {
+        v = $0; sub(/^[[:space:]]+Location:[[:space:]]+/, "", v); sub(/\/+$/, "", v); loc = v; next
+    }
+    # Match only permanent tracker rejection errors; ignore temporary timeouts/maintenance
+    err == "" && tolower($0) ~ /tracker gave an error:.*(unregistered|not registered|not found|deleted|not exist|pruned)/ {
+        v = $0
+        sub(/^[[:space:]]+/, "", v)
+        sub(/[[:space:]]+$/, "", v)
+        # Strip the CLI prefix case-insensitively to keep the summary table compact
+        if (tolower(v) ~ /^tracker gave an error: /) v = substr(v, 24)
+        else if (tolower(v) ~ /^error: /) v = substr(v, 8)
+        else if (tolower(v) ~ /^tracker: /) v = substr(v, 10)
+        err = v
+        next
+    }
+    END { flush() }
+' <<< "$ALL_TORRENT_DETAILS")
 
 if [ "$HEADER_PRINTED" = true ]; then
     printf '%*s\n' "$COL_TOTAL" "" | tr ' ' '-'
